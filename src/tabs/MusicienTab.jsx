@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from "react";
 import { CHURCHES } from "../config";
 import { EN_NOTES, FR_NOTES, prefKey, semit, transposeLine } from "../lib/music";
+import { addLiveSong, fetchProgItems, removeLiveSong } from "../lib/livePrograms";
+import { SongSearch } from "../components/SongSearch";
 
 // ══════════════════════════════════════════════════
 //  MUSICIEN TAB
@@ -8,7 +10,8 @@ import { EN_NOTES, FR_NOTES, prefKey, semit, transposeLine } from "../lib/music"
 export function MusicienTab({user,st,church}){
   const cid=church||user.church||"creil";
   const ch=CHURCHES[cid]||CHURCHES.creil;
-  const today=new Date();today.setHours(0,0,0,0);
+  // Un programme reste affiché jusqu'à 7h le lendemain (veillées, Nuit de la Traversée…)
+  const today=new Date(Date.now()-7*3600*1000);today.setHours(0,0,0,0);
   const upcomingProgs=st.programs.filter(p=>p.churchId===cid&&p.date&&new Date(p.date+"T00:00:00")>=today).sort((a,b)=>new Date(a.date)-new Date(b.date));
   const allProgs=st.programs.filter(p=>p.churchId===cid&&p.date&&new Date(p.date+"T00:00:00")>=today).sort((a,b)=>new Date(a.date)-new Date(b.date));
   const progs=upcomingProgs.length>0?upcomingProgs:allProgs;
@@ -16,12 +19,18 @@ export function MusicienTab({user,st,church}){
   const activeProg=progs[progIdx]||null;
   const [songKeys,setSongKeys]=useState(()=>{try{return JSON.parse(localStorage.getItem("jclc_keys_"+user?.id)||"{}");}catch{return{};}});
   const [notation,setNotation]=useState("fr");
-  const [viewIdx,setViewIdx]=useState(null);
+  const [view,setView]=useState(null); // {i,sid} : chant ouvert en plein écran
   const [fontSize,setFontSize]=useState(16);
   const [autoScroll,setAutoScroll]=useState(false);
   const [lineNotes,setLineNotes]=useState(()=>{try{return JSON.parse(localStorage.getItem("jclc_notes_"+user?.id)||"{}");}catch{return{};}});
   const [editingNote,setEditingNote]=useState(null); // {sid,si,li}
   const [noteInput,setNoteInput]=useState("");
+  const [liveItems,setLiveItems]=useState({}); // { progId: chants relus en ligne }
+  const [msg,setMsg]=useState("");
+  const msgTimer=useRef();
+  function say(t){setMsg(t);clearTimeout(msgTimer.current);msgTimer.current=setTimeout(()=>setMsg(""),3500);}
+  function putItems(id,its){setLiveItems(l=>JSON.stringify(l[id])===JSON.stringify(its)?l:{...l,[id]:its});}
+  const [extras,setExtras]=useState(()=>{try{return JSON.parse(localStorage.getItem("jclc_extras_"+user?.id)||"{}");}catch{return{};}});
 
   function getLineNoteKey(sid,si,li){return `${sid}_${si}_${li}`;}
   function getLineNote(sid,si,li){return lineNotes[getLineNoteKey(sid,si,li)]||"";}
@@ -54,7 +63,75 @@ export function MusicienTab({user,st,church}){
     else{clearInterval(scrollTimer.current);}
     return()=>clearInterval(scrollTimer.current);
   },[autoScroll]);
-  const items=activeProg?(activeProg.items||activeProg.songs||[]):[];
+  const progItems=activeProg?(liveItems[activeProg.id]||activeProg.items||activeProg.songs||[]):[];
+  // Chants ajoutés à la volée depuis la bibliothèque : propres à cet appareil,
+  // le programme officiel n'est jamais modifié.
+  const extraKey=activeProg?.id||"noprog";
+  const extraItems=(extras[extraKey]||[]).filter(id=>st.songs.some(s=>s.id===id)&&!progItems.some(it=>it.songId===id)).map(id=>({songId:id,extra:true}));
+  const items=[...progItems,...extraItems];
+  const itemId=it=>it?.songId||it?.id;
+  // Si quelqu'un ajoute ou retire un chant pendant qu'on joue, on reste sur le chant ouvert
+  const viewIdx=(()=>{
+    if(!view)return null;
+    if(!view.sid||itemId(items[view.i])===view.sid)return view.i;
+    const f=items.findIndex(it=>itemId(it)===view.sid);
+    return f!==-1?f:items.length?Math.min(view.i,items.length-1):null;
+  })();
+  function setViewIdx(v){const i=typeof v==="function"?v(viewIdx):v;setView(i===null?null:{i,sid:itemId(items[i])});}
+  const firstAdded=items.findIndex(it=>it.live||it.extra);
+  const canShareHere=!!activeProg&&(user?.role==="admin"||user?.role==="pasteur"||user?.canEditProg===true);
+  async function shareSong(song){
+    const id=activeProg.id;
+    const its=await addLiveSong(id,song);
+    if(!its){say("⚠️ Pas enregistré : vérifiez la connexion et réessayez");return;}
+    putItems(id,its);
+    setView({i:its.findIndex(it=>it.songId===song.id),sid:song.id});
+    if(scrollRef.current)scrollRef.current.scrollTop=0;
+    say(`🎵 « ${song.title} » ajouté pour tous`);
+  }
+  async function unshareSong(songId){
+    const id=activeProg.id;
+    const its=await removeLiveSong(id,songId);
+    if(!its){say("⚠️ Pas enregistré : vérifiez la connexion et réessayez");return;}
+    putItems(id,its);
+    say("Chant retiré pour tous");
+  }
+  const msgBox=msg?<div role="status" style={{position:"fixed",bottom:88,right:16,left:16,margin:"0 auto",maxWidth:360,textAlign:"center",background:"#2D2B6B",color:"#fff",padding:"12px 18px",borderRadius:14,fontSize:13,fontWeight:600,zIndex:10000,boxShadow:"0 8px 32px rgba(0,0,0,.4)"}}>{msg}</div>:null;
+  const searchProps={songs:st.songs,onPick:openFromLibrary,onShare:canShareHere?shareSong:undefined,sharedIds:progItems.map(itemId)};
+  function saveExtras(ids){
+    const n={...extras,[extraKey]:ids};
+    if(!ids.length)delete n[extraKey];
+    setExtras(n);
+    try{localStorage.setItem("jclc_extras_"+user?.id,JSON.stringify(n));}catch{}
+  }
+  function openFromLibrary(song){
+    const found=items.findIndex(it=>(it.songId||it.id)===song.id);
+    if(found===-1)saveExtras([...extraItems.map(it=>it.songId),song.id]);
+    setView({i:found===-1?items.length:found,sid:song.id});
+    if(scrollRef.current)scrollRef.current.scrollTop=0;
+  }
+  function removeExtra(idx){
+    const id=items[idx].songId;
+    if(items[idx].live){
+      if(window.confirm("Retirer ce chant pour tout le monde ?"))unshareSong(id);
+      return;
+    }
+    saveExtras(extraItems.map(it=>it.songId).filter(x=>x!==id));
+  }
+  // Pendant le culte : on vérifie toutes les 8 secondes si un chant a été ajouté
+  useEffect(()=>{
+    const id=activeProg?.id;
+    if(!id)return;
+    let stop=false;
+    const check=async()=>{
+      if(document.visibilityState!=="visible")return;
+      const its=await fetchProgItems(id);
+      if(its&&!stop)putItems(id,its);
+    };
+    check();
+    const t=setInterval(check,8000);
+    return()=>{stop=true;clearInterval(t);};
+  },[activeProg?.id]);
   if(viewIdx!==null){
     const item=items[viewIdx];
     if(!item){setViewIdx(null);return null;}
@@ -66,12 +143,13 @@ export function MusicienTab({user,st,church}){
     const st_=semit(srcKey,dispKey);
     return(
       <div style={{position:"fixed",inset:0,background:"#0f172a",color:"#f1f5f9",zIndex:9999,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+        {msgBox}
         {/* Barre du haut */}
         <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"rgba(0,0,0,.6)",borderBottom:"1px solid rgba(255,255,255,.1)",flexShrink:0,flexWrap:"wrap"}}>
           <button className="btn btn-g btn-sm" onClick={()=>setViewIdx(null)}>← Liste</button>
           <div style={{flex:1,textAlign:"center",minWidth:0}}>
             <div style={{fontWeight:700,fontSize:14,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{songData.title||item.title}</div>
-            <div style={{fontSize:10,opacity:.5}}>{activeProg.title} · Ton. {dispKey}</div>
+            <div style={{fontSize:10,opacity:.5}}>{item.extra?"Bibliothèque":activeProg?.title} · Ton. {dispKey}</div>
           </div>
           <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,origKey,-1)}>−1</button>
           <div style={{display:"flex",gap:2}}>
@@ -88,18 +166,23 @@ export function MusicienTab({user,st,church}){
         <div style={{flex:1,display:"flex",overflow:"hidden"}}>
           {/* Liste chants - colonne gauche */}
           <div style={{width:180,flexShrink:0,borderRight:"1px solid rgba(255,255,255,.1)",overflowY:"auto",background:"rgba(0,0,0,.3)"}}>
+            <div style={{padding:8}}><SongSearch {...searchProps} dark/></div>
             <div style={{padding:"8px 0",fontSize:10,fontWeight:700,color:"rgba(255,255,255,.3)",textTransform:"uppercase",letterSpacing:1,textAlign:"center"}}>Programme</div>
             {items.map((it,i)=>{
               const sd=getSong(it.songId||it.id,it.title||it.songTitle);
-              return(<button key={i} onClick={()=>{setViewIdx(i);if(scrollRef.current)scrollRef.current.scrollTop=0;}} style={{
-                width:"100%",padding:"10px 12px",
+              return(<React.Fragment key={i}>
+              {i===firstAdded&&<div style={{padding:"14px 0 8px",fontSize:10,fontWeight:700,color:"#FCD34D",textTransform:"uppercase",letterSpacing:1,textAlign:"center"}}>Chants ajoutés</div>}
+              <div style={{display:"flex"}}><button onClick={()=>{setViewIdx(i);if(scrollRef.current)scrollRef.current.scrollTop=0;}} style={{
+                flex:1,minWidth:0,padding:"10px 12px",
                 background:i===viewIdx?"#6366f1":"transparent",
                 color:i===viewIdx?"#fff":"rgba(255,255,255,.6)",
                 border:"none",borderBottom:"1px solid rgba(255,255,255,.05)",
                 cursor:"pointer",fontSize:12,fontWeight:i===viewIdx?700:400,
                 textAlign:"left",display:"block",
                 overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"
-              }}>{i+1}. {sd.title||it.title||"?"}</button>);
+              }}>{i+1}. {sd.title||it.title||"?"}</button>
+              {(it.extra||(it.live&&canShareHere))&&<button onClick={()=>removeExtra(i)} aria-label="Retirer ce chant" style={{width:34,flexShrink:0,background:"transparent",border:"none",color:"rgba(255,255,255,.6)",cursor:"pointer",fontSize:13}}>✕</button>}
+              </div></React.Fragment>);
             })}
           </div>
           {/* Chant - colonne droite */}
@@ -160,11 +243,13 @@ export function MusicienTab({user,st,church}){
     <div>
       <div className="ph"><div><div className="pt">🎸 Vue Musicien</div><div className="ps">{ch.fullName}</div></div></div>
       <div className="card"><div className="empty"><div className="empty-icon">📋</div><div>Aucun programme à venir</div><div style={{fontSize:12,color:"var(--txt2)",marginTop:8}}>L'admin doit créer un programme.</div></div></div>
+      <div style={{margin:"16px"}}><SongSearch {...searchProps}/></div>
     </div>
   );
 
   return(
     <div>
+      {msgBox}
       <div className="ph"><div><div className="pt">🎸 Vue Musicien</div><div className="ps">{ch.fullName} · Mode OnSong</div></div></div>
       {progs.length>1&&(
         <div style={{display:"flex",gap:8,marginBottom:16,flexWrap:"wrap",padding:"0 16px"}}>
@@ -180,7 +265,7 @@ export function MusicienTab({user,st,church}){
           <div className="card" style={{background:`linear-gradient(135deg,${ch.bg},white)`,border:`2px solid ${ch.color}`,margin:"0 16px 16px",display:"flex",alignItems:"center",gap:12}}>
             <div style={{flex:1}}>
               <div style={{fontWeight:800,fontSize:18,color:ch.color}}>{activeProg.title||"Programme"}</div>
-              <div style={{fontSize:13,color:"var(--txt2)",marginTop:4}}>{activeProg.date&&new Date(activeProg.date+"T00:00:00").toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long",year:"numeric"})} · {items.length} chant(s)</div>
+              <div style={{fontSize:13,color:"var(--txt2)",marginTop:4}}>{activeProg.date&&new Date(activeProg.date+"T00:00:00").toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long",year:"numeric"})} · {progItems.length} chant(s)</div>
             </div>
             <button className="btn btn-p" onClick={()=>setViewIdx(0)}>▶ Démarrer</button>
           </div>
@@ -188,6 +273,7 @@ export function MusicienTab({user,st,church}){
             <button className={`btn btn-xs ${notation==="fr"?"btn-p":"btn-g"}`} onClick={()=>setNotation("fr")}>Do Ré Mi</button>
             <button className={`btn btn-xs ${notation==="en"?"btn-p":"btn-g"}`} onClick={()=>setNotation("en")}>C D E</button>
           </div>
+          <div style={{margin:"0 16px 16px"}}><SongSearch {...searchProps}/></div>
           {items.map((item,idx)=>{
             const sid=item.songId||item.id||("item-"+idx);
             const songData=getSong(sid,item.title||item.songTitle);
@@ -207,6 +293,8 @@ export function MusicienTab({user,st,church}){
                       {songData.categorie&&<span style={{background:"var(--sur2)",borderRadius:4,padding:"1px 6px"}}>{songData.categorie}</span>}
                       {songData.tempo&&<span>♩ {songData.tempo} BPM</span>}
                       {hasSections&&<span style={{color:"var(--ind)",fontSize:11}}>✓ Partition</span>}
+                      {(item.extra||item.live)&&<span style={{background:"#FEF3C7",color:"#92400E",borderRadius:4,padding:"1px 6px"}}>{item.live?"Ajouté pour tous":"Ajouté pour moi"}</span>}
+                      {(item.extra||(item.live&&canShareHere))&&<button className="btn btn-g btn-xs" onClick={()=>removeExtra(idx)}>✕ Retirer</button>}
                     </div>
                   </div>
                   <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:4}}>
