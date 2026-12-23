@@ -41,4 +41,8 @@ async function changeItems(id,fn){
 
 export const addLiveSong=(id,song)=>changeItems(id,its=>its.some(it=>it.songId===song.id)?its:[...its,{songId:song.id,key:song.key,categorie:song.categorie||"",notesProg:"",live:true}]);
 
+// Change la tonalité d'un chant pour tout le monde. keyRev fait oublier les choix personnels
+// faits avant, pour que toute l'équipe joue dans la même tonalité.
+export const setLiveKey=(id,songId,key)=>changeItems(id,its=>its.map(it=>it.songId===songId?{...it,key,keyRev:Date.now()}:it));
+
 export const removeLiveSong=(id,songId)=>changeItems(id,its=>its.filter(it=>!(it.live&&it.songId===songId)));

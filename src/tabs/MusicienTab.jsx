@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from "react";
 import { CHURCHES } from "../config";
-import { EN_NOTES, FR_NOTES, prefKey, semit, transposeLine } from "../lib/music";
-import { addLiveSong, fetchProgItems, removeLiveSong } from "../lib/livePrograms";
+import { isMinorKey, keyChoices, keyIdx, keyName, keyShift } from "../lib/keys";
+import { transposeLine } from "../lib/music";
+import { addLiveSong, fetchProgItems, removeLiveSong, setLiveKey } from "../lib/livePrograms";
 import { SongSearch } from "../components/SongSearch";
 
 // ══════════════════════════════════════════════════
@@ -44,18 +45,24 @@ export function MusicienTab({user,st,church}){
   }
   const scrollRef=useRef();
   const scrollTimer=useRef();
-  const NOTES_FR=FR_NOTES;
-  const NOTES_EN=EN_NOTES;
-  const CUR_NOTES=notation==="fr"?NOTES_FR:NOTES_EN;
   // Clé de stockage scopée par programme + chant, pour que la tonalité choisie
   // pour un chant dans un programme ne "fuite" pas vers ce même chant dans un autre programme.
-  function skey(sid){return `${activeProg?.id||"noprog"}_${sid}`;}
-  function getKey(sid,orig){const k=songKeys[skey(sid)]||(orig||"Do");return prefKey(k.replace(/^Re(?=#|b|$)/,"Ré"));}
-  function changeKey(sid,orig,delta){
-    const cur=getKey(sid,orig);
-    const ci=CUR_NOTES.indexOf(cur)!==-1?CUR_NOTES.indexOf(cur):NOTES_FR.indexOf(cur);
-    if(ci===-1)return;
-    setSongKeys(k=>{const nk={...k,[skey(sid)]:CUR_NOTES[(ci+delta+12)%12]};try{localStorage.setItem("jclc_keys_"+user?.id,JSON.stringify(nk));}catch{}return nk;});
+  // Quand la tonalité est changée pour tous (keyRev), les anciens choix personnels ne comptent plus.
+  function skey(sid){
+    const rev=progItems.find(it=>it.songId===sid)?.keyRev;
+    return `${activeProg?.id||"noprog"}_${sid}${rev?"_"+rev:""}`;
+  }
+  function getKey(sid,srcKey,orig){
+    const k=songKeys[skey(sid)]||orig;
+    const i=keyIdx(k);
+    return i<0?k:keyName(i,isMinorKey(srcKey),notation);
+  }
+  function saveKeys(fn){setSongKeys(k=>{const nk=fn({...k});try{localStorage.setItem("jclc_keys_"+user?.id,JSON.stringify(nk));}catch{}return nk;});}
+  function pickKey(sid,srcKey,idx){saveKeys(k=>({...k,[skey(sid)]:keyName(idx,isMinorKey(srcKey))}));}
+  function resetKey(sid){saveKeys(k=>{delete k[skey(sid)];return k;});}
+  function changeKey(sid,srcKey,orig,delta){
+    const sk=skey(sid);
+    saveKeys(k=>{const i=keyIdx(k[sk]||orig);if(i>=0)k[sk]=keyName(i+delta,isMinorKey(srcKey));return k;});
   }
   function getSong(songId,title){return st.songs.find(s=>s.id===songId)||{title:title||"?",key:"Do",sections:[]};}
   useEffect(()=>{
@@ -64,8 +71,10 @@ export function MusicienTab({user,st,church}){
     return()=>clearInterval(scrollTimer.current);
   },[autoScroll]);
   const progItems=activeProg?(liveItems[activeProg.id]||activeProg.items||activeProg.songs||[]):[];
+  const itemsRef=useRef({id:null,items:[]});itemsRef.current={id:activeProg?.id,items:progItems};
+  const songsRef=useRef([]);songsRef.current=st.songs;
   // Chants ajoutés à la volée depuis la bibliothèque : propres à cet appareil,
-  // le programme officiel n'est jamais modifié.
+  // ils ne sont pas enregistrés dans le programme.
   const extraKey=activeProg?.id||"noprog";
   const extraItems=(extras[extraKey]||[]).filter(id=>st.songs.some(s=>s.id===id)&&!progItems.some(it=>it.songId===id)).map(id=>({songId:id,extra:true}));
   const items=[...progItems,...extraItems];
@@ -80,14 +89,28 @@ export function MusicienTab({user,st,church}){
   function setViewIdx(v){const i=typeof v==="function"?v(viewIdx):v;setView(i===null?null:{i,sid:itemId(items[i])});}
   const firstAdded=items.findIndex(it=>it.live||it.extra);
   const canShareHere=!!activeProg&&(user?.role==="admin"||user?.role==="pasteur"||user?.canEditProg===true);
-  async function shareSong(song){
+  async function shareSong(song,key){
     const id=activeProg.id;
-    const its=await addLiveSong(id,song);
+    const its=await addLiveSong(id,{...song,key:key||song.key});
     if(!its){say("⚠️ Pas enregistré : vérifiez la connexion et réessayez");return;}
     putItems(id,its);
     setView({i:its.findIndex(it=>it.songId===song.id),sid:song.id});
     if(scrollRef.current)scrollRef.current.scrollTop=0;
     say(`🎵 « ${song.title} » ajouté pour tous`);
+  }
+  async function shareKey(songId,key){
+    const id=activeProg.id;
+    const its=await setLiveKey(id,songId,key);
+    if(!its){say("⚠️ Pas enregistré : vérifiez la connexion et réessayez");return;}
+    putItems(id,its);
+    say(`🎵 Tonalité ${key} pour tous`);
+  }
+  // Bouton réservé aux habilités : partager la tonalité affichée (ou le chant, s'il n'est ouvert que pour soi)
+  function shareKeyBtn(item,srcKey,origKey,dispKey){
+    if(!canShareHere||!item.songId)return null;
+    const key=keyName(keyIdx(dispKey),isMinorKey(srcKey));
+    if(!item.extra&&keyShift(origKey,dispKey)===0)return null;
+    return <button onClick={()=>item.extra?shareSong(getSong(item.songId),key):shareKey(item.songId,key)} style={{padding:"6px 12px",borderRadius:8,border:"none",background:"#F59E0B",color:"#1e1b4b",fontSize:12,fontWeight:800,cursor:"pointer",whiteSpace:"nowrap"}}>{item.extra?`+ Pour tous en ${dispKey}`:`${dispKey} pour tous`}</button>;
   }
   async function unshareSong(songId){
     const id=activeProg.id;
@@ -97,7 +120,7 @@ export function MusicienTab({user,st,church}){
     say("Chant retiré pour tous");
   }
   const msgBox=msg?<div role="status" style={{position:"fixed",bottom:88,right:16,left:16,margin:"0 auto",maxWidth:360,textAlign:"center",background:"#2D2B6B",color:"#fff",padding:"12px 18px",borderRadius:14,fontSize:13,fontWeight:600,zIndex:10000,boxShadow:"0 8px 32px rgba(0,0,0,.4)"}}>{msg}</div>:null;
-  const searchProps={songs:st.songs,onPick:openFromLibrary,onShare:canShareHere?shareSong:undefined,sharedIds:progItems.map(itemId)};
+  const searchProps={songs:st.songs,onPick:openFromLibrary,onShare:canShareHere?shareSong:undefined,sharedIds:progItems.map(itemId),keysFor:s=>keyChoices(s.key,notation)};
   function saveExtras(ids){
     const n={...extras,[extraKey]:ids};
     if(!ids.length)delete n[extraKey];
@@ -126,7 +149,11 @@ export function MusicienTab({user,st,church}){
     const check=async()=>{
       if(document.visibilityState!=="visible")return;
       const its=await fetchProgItems(id);
-      if(its&&!stop)putItems(id,its);
+      if(!its||stop)return;
+      const before=itemsRef.current;
+      const changed=before.id===id&&its.find(it=>it.keyRev&&before.items.some(b=>b.songId===it.songId&&(b.keyRev||0)<it.keyRev));
+      putItems(id,its);
+      if(changed)say(`🎵 « ${songsRef.current.find(s=>s.id===changed.songId)?.title||"Chant"} » : tonalité ${changed.key} pour tous`);
     };
     check();
     const t=setInterval(check,8000);
@@ -139,28 +166,29 @@ export function MusicienTab({user,st,church}){
     const songData=getSong(sid,item.title||item.songTitle);
     const srcKey=songData.key||"Do"; // tonalité dans laquelle les accords sont écrits (bibliothèque)
     const origKey=item.key||srcKey;   // tonalité choisie dans le programme
-    const dispKey=getKey(sid,origKey);
-    const st_=semit(srcKey,dispKey);
+    const dispKey=getKey(sid,srcKey,origKey);
+    const st_=keyShift(srcKey,dispKey);
     return(
       <div style={{position:"fixed",inset:0,background:"#0f172a",color:"#f1f5f9",zIndex:9999,display:"flex",flexDirection:"column",overflow:"hidden"}}>
         {msgBox}
         {/* Barre du haut */}
         <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"rgba(0,0,0,.6)",borderBottom:"1px solid rgba(255,255,255,.1)",flexShrink:0,flexWrap:"wrap"}}>
           <button className="btn btn-g btn-sm" onClick={()=>setViewIdx(null)}>← Liste</button>
-          <div style={{flex:1,textAlign:"center",minWidth:0}}>
+          <div style={{flex:"1 1 130px",textAlign:"center",minWidth:0}}>
             <div style={{fontWeight:700,fontSize:14,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{songData.title||item.title}</div>
-            <div style={{fontSize:10,opacity:.5}}>{item.extra?"Bibliothèque":activeProg?.title} · Ton. {dispKey}</div>
+            <div style={{fontSize:10,opacity:.5,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>Ton. {dispKey} · {item.extra?"Bibliothèque":activeProg?.title}</div>
           </div>
-          <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,origKey,-1)}>−1</button>
-          <div style={{display:"flex",gap:2}}>
-            {CUR_NOTES.map(n=><button key={n} onClick={()=>setSongKeys(k=>{const nk={...k,[skey(sid)]:n};try{localStorage.setItem("jclc_keys_"+user?.id,JSON.stringify(nk));}catch{}return nk;})} style={{padding:"2px 5px",borderRadius:4,fontSize:10,fontWeight:700,background:dispKey===n?"#6366f1":"rgba(255,255,255,.1)",color:"#fff",border:"none",cursor:"pointer"}}>{n}</button>)}
+          <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,srcKey,origKey,-1)}>−1</button>
+          <div style={{display:"flex",gap:2,flexWrap:"wrap"}}>
+            {keyChoices(srcKey,notation).map(({idx:n,label})=><button key={n} onClick={()=>pickKey(sid,srcKey,n)} style={{padding:"2px 5px",borderRadius:4,fontSize:10,fontWeight:700,background:dispKey===label?"#6366f1":"rgba(255,255,255,.1)",color:"#fff",border:"none",cursor:"pointer"}}>{label}</button>)}
           </div>
-          <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,origKey,+1)}>+1</button>
+          <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,srcKey,origKey,+1)}>+1</button>
           <button className={`btn btn-xs ${notation==="fr"?"btn-p":"btn-g"}`} onClick={()=>setNotation("fr")}>Do</button>
           <button className={`btn btn-xs ${notation==="en"?"btn-p":"btn-g"}`} onClick={()=>setNotation("en")}>C</button>
           <button className="btn btn-g btn-xs" onClick={()=>setFontSize(f=>Math.max(12,f-2))}>A−</button>
           <button className="btn btn-g btn-xs" onClick={()=>setFontSize(f=>Math.min(32,f+2))}>A+</button>
           <button className={`btn btn-xs ${autoScroll?"btn-p":"btn-g"}`} onClick={()=>setAutoScroll(a=>!a)}>⏬</button>
+          {shareKeyBtn(item,srcKey,origKey,dispKey)}
         </div>
         {/* Corps : liste gauche + chant droite */}
         <div style={{flex:1,display:"flex",overflow:"hidden"}}>
@@ -279,9 +307,8 @@ export function MusicienTab({user,st,church}){
             const songData=getSong(sid,item.title||item.songTitle);
             const srcKey=songData.key||"Do"; // tonalité dans laquelle les accords sont écrits (bibliothèque)
             const origKey=item.key||srcKey;   // tonalité choisie dans le programme
-            const dispKey=getKey(sid,origKey);
-            const st_=semit(srcKey,dispKey);
-            const normOrig=origKey.replace(/m$/,"").replace(/^Re$/,"Ré");
+            const dispKey=getKey(sid,srcKey,origKey);
+            const st_=keyShift(srcKey,dispKey);
             const semitones=(st_+12)%12;
             const hasSections=songData.sections&&songData.sections.length>0;
             return(
@@ -304,10 +331,11 @@ export function MusicienTab({user,st,church}){
                   </div>
                 </div>
                 <div style={{display:"flex",alignItems:"center",gap:3,flexWrap:"wrap",marginBottom:hasSections?8:0}}>
-                  <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,origKey,-1)}>−1</button>
-                  {CUR_NOTES.map(n=><button key={n} onClick={()=>setSongKeys(k=>{const nk={...k,[skey(sid)]:n};try{localStorage.setItem("jclc_keys_"+user?.id,JSON.stringify(nk));}catch{}return nk;})} className={`kbtn${dispKey===n?" on":""}`} style={{padding:"2px 6px",fontSize:10}}>{n}</button>)}
-                  <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,origKey,+1)}>+1</button>
-                  {dispKey!==origKey&&<button className="btn btn-g btn-xs" onClick={()=>setSongKeys(k=>{const nk={...k};delete nk[skey(sid)];try{localStorage.setItem("jclc_keys_"+user?.id,JSON.stringify(nk));}catch{}return nk;})}>↺ {origKey}</button>}
+                  <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,srcKey,origKey,-1)}>−1</button>
+                  {keyChoices(srcKey,notation).map(({idx:n,label})=><button key={n} onClick={()=>pickKey(sid,srcKey,n)} className={`kbtn${dispKey===label?" on":""}`} style={{padding:"2px 6px",fontSize:10}}>{label}</button>)}
+                  <button className="btn btn-g btn-xs" onClick={()=>changeKey(sid,srcKey,origKey,+1)}>+1</button>
+                  {keyShift(origKey,dispKey)!==0&&<button className="btn btn-g btn-xs" onClick={()=>resetKey(sid)}>↺ {keyName(keyIdx(origKey),isMinorKey(srcKey),notation)}</button>}
+                  {shareKeyBtn(item,srcKey,origKey,dispKey)}
                 </div>
                 {hasSections&&(
                   <details>

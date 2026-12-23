@@ -18,8 +18,9 @@ export function searchSongs(index,query,max=20){
   return[...starts,...titles,...lyrics].slice(0,max);
 }
 
-export function SongSearch({songs,onPick,onShare,sharedIds,dark}){
+export function SongSearch({songs,onPick,onShare,sharedIds,keysFor,dark}){
   const [q,setQ]=useState("");
+  const [askKey,setAskKey]=useState(null); // chant dont on choisit la tonalité avant de l'ajouter pour tous
   const index=useMemo(()=>[...(songs||[])]
     .sort((a,b)=>(a.title||"").localeCompare(b.title||"","fr",{sensitivity:"base"}))
     .map(song=>({
@@ -50,7 +51,13 @@ export function SongSearch({songs,onPick,onShare,sharedIds,dark}){
                 {s.title}
                 <span style={{fontWeight:400,fontSize:11,opacity:.65,marginLeft:6}}>{s.key||""}</span>
               </button>
-              {onShare&&!(sharedIds||[]).includes(s.id)&&<button onClick={()=>{setQ("");onShare(s);}} style={{margin:dark?"0 8px 8px 12px":"0 10px 0 0",padding:"7px 10px",borderRadius:8,border:"none",background:"#6366f1",color:"#fff",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>+ Pour tous</button>}
+              {onShare&&!(sharedIds||[]).includes(s.id)&&<button onClick={()=>setAskKey(askKey===s.id?null:s.id)} style={{margin:dark?"0 8px 8px 12px":"0 10px 0 0",padding:"7px 10px",borderRadius:8,border:"none",background:"#6366f1",color:"#fff",fontSize:12,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>+ Pour tous</button>}
+              {askKey===s.id&&<div style={{flexBasis:"100%",padding:"0 12px 12px"}}>
+                <div style={{fontSize:12,marginBottom:6,color:dark?"#fff":"#1e293b"}}>Dans quelle tonalité ?</div>
+                <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(42px,1fr))",gap:5}}>
+                  {keysFor(s).map(k=><button key={k.idx} aria-label={`Ajouter pour tous en ${k.label}`} onClick={()=>{setQ("");setAskKey(null);onShare(s,k.value);}} style={{padding:"9px 0",borderRadius:7,border:"none",fontSize:12,fontWeight:700,cursor:"pointer",background:k.value===s.key?"#F59E0B":dark?"rgba(255,255,255,.18)":"#EEF2FF",color:k.value===s.key?"#1e1b4b":dark?"#fff":"#3730A3"}}>{k.label}</button>)}
+                </div>
+              </div>}
               </div>
             ))}
         </div>
